@@ -69,7 +69,7 @@ def get_github_kb():
         [
             InlineKeyboardButton(
                 text="🐈 Исходный код на GitHub",
-                url="https://github.com/sakkkurai/sleepwalkeerrbot"
+                url="https://github.com/wxrldpaw/sleepwalkeerrbot"
             )
         ]
     ])
