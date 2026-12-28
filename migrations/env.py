@@ -11,7 +11,9 @@ from alembic import context
 
 alembic_config = context.config
 
-if alembic_config.config_file_name is not None:
+external_connection = alembic_config.attributes.get("connection")
+
+if alembic_config.config_file_name is not None and external_connection is None:
     fileConfig(alembic_config.config_file_name)
 
 target_metadata = Base.metadata
@@ -60,5 +62,7 @@ async def run_migrations_online() -> None:
 
 if context.is_offline_mode():
     run_migrations_offline()
+elif external_connection is not None:
+    do_run_migrations(external_connection)
 else:
     asyncio.run(run_migrations_online())

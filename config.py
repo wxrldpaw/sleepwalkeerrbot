@@ -1,7 +1,7 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 
-version = 2.9
+version = "3.0.0"
 
 class Settings(BaseSettings):
 
@@ -16,6 +16,10 @@ class Settings(BaseSettings):
 
     ADMIN_ID: int
     DB_URL: str
+
+    TIMEZONE: str = "Europe/Kyiv"
+    POST_INTERVAL_MINUTES: int = Field(default=60, ge=0)
+    BACKUP_HOUR: int = Field(default=5, ge=0, le=23)
 
     model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8')
 

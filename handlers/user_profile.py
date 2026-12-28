@@ -6,7 +6,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.fsm.context import FSMContext
 import psutil
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from config import config
 from database.core import async_session_maker
@@ -14,79 +14,47 @@ from database.models import Post, User
 from aiogram import html
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 from states import UserState
+from utils.access import is_admin
+from utils.profile import HIDDEN_NOTICE, can_view_profile, profile_view
+from utils.text import RESERVED_NAME, clean_name, is_visible, parse_user_id
 from datetime import datetime
-from keyboards.inline import get_github_kb, get_profile_kb
-from keyboards.reply import get_edit_profile_kb, get_main_reply_keyboard, get_back_to_menu_kb
+from keyboards.inline import MyPostCallback, get_github_kb, get_post_link
+from keyboards.reply import HIDE_PROFILE, SHOW_PROFILE, get_edit_profile_kb, get_main_reply_keyboard, get_back_to_menu_kb
 from config import version
 import time
 
 router = Router()
 BOT_START_TIME = datetime.now()
 POSTS_PER_PAGE = 5
+STATUS_ICONS = {"pending": "⏳", "scheduled": "🕓", "approved": "🟢", "rejected": "🔴", "withdrawn": "↩️"}
 psutil.cpu_percent(interval=None)
 _proc = psutil.Process(os.getpid())
 _proc.cpu_percent(interval=None)
 
-@router.message(CommandStart())
-async def cmd_start(message: types.Message, command: CommandObject):
+@router.message(F.chat.type == "private", CommandStart())
+async def cmd_start(message: types.Message, command: CommandObject, is_new_user: bool = False):
     async with async_session_maker() as session:
-        user = await session.get(User, message.from_user.id)
         keyboard = get_main_reply_keyboard()
-        is_new_user = False
 
-        if not user:
-            new_user = User(
-                user_id=message.from_user.id,
-                username=message.from_user.username,
-                full_name=message.from_user.full_name
-            )
-            session.add(new_user)
-            await session.commit()
-            user = new_user
-            is_new_user = True
+        target_user = None
+        args = command.args or ""
+        is_profile_link = args.startswith(("info_", "post_"))
+        target_id = parse_user_id(args[5:]) if is_profile_link else None
 
-        args = command.args
-        if args and args.startswith("info_"):
-            try:
-                target_user_id = int(args.replace("info_", ""))
-                target_user = await session.get(User, target_user_id)
+        if target_id and args.startswith("post_"):
+            post = await session.get(Post, target_id)
+            if post and (post.status == "approved" or post.user_id == message.from_user.id):
+                target_user = await session.get(User, post.user_id)
+        elif target_id:
+            target_user = await session.get(User, target_id)
 
-                if target_user:
-                    if is_new_user:
-                        await message.answer(
-                            "👋 <b>Привет!</b>\n\n"
-                            "<i>Я — бот для предложки. Хочешь, чтобы твои фото попали в канал?</i> 📸\n\n"
-                            "👇 <b>Всё просто:</b> <i>отправь мне фото или видео прямо в этот чат, и мы начнём!</i>",
-                            reply_markup=keyboard
-                        )
-
-                    username_text = f"@{html.quote(target_user.username)}" if target_user.username else "Не указано"
-                    admin_status = "\n<b><i>👮🏻 Пользователь является администратором сообщества.</i></b>" if target_user.is_admin else ""
-
-
-                    public_text = (
-                        f"👤 <b>ПРОФИЛЬ ПОЛЬЗОВАТЕЛЯ {html.quote(target_user.full_name)}</b>\n"
-                        f"➖➖➖➖➖➖➖➖\n"
-                        f"🆔 <b>ID:</b> {target_user.user_id}\n"
-                        f"🏷 <b>Юзернейм:</b> {username_text}\n"
-                        f"📝 <b>О себе:</b> {html.quote(target_user.description or 'Не указано')}\n"
-                        f"➖➖➖➖➖➖➖➖\n"
-                        f"📅 <b>Регистрация:</b> {target_user.created_at.strftime('%d.%m.%Y')}"
-                        f"{admin_status}"
-                    )
-
-                    await message.answer(public_text, reply_markup=get_profile_kb(
-                        target_user_id=target_user.user_id,
-                        target_is_admin=target_user.is_admin,
-                        viewer_id=message.from_user.id
-                    ))
-                else:
-                    await message.answer("<i>❌ Пользователь не найден.</i>")
-
+        if is_profile_link and not is_new_user:
+            if not target_user:
+                await message.answer("<i>❌ Пользователь не найден.</i>")
                 return
-
-            except ValueError:
-                pass
+            text, kb = await profile_view(target_user, message.from_user.id, message.chat)
+            await message.answer(text, reply_markup=kb)
+            return
 
         if is_new_user:
             await message.answer(
@@ -95,6 +63,9 @@ async def cmd_start(message: types.Message, command: CommandObject):
                 "👇 <b>Всё просто:</b> <i>отправь мне фото или видео прямо в этот чат, и мы начнём!</i>",
                 reply_markup=keyboard
             )
+            if target_user:
+                text, kb = await profile_view(target_user, message.from_user.id, message.chat)
+                await message.answer(text, reply_markup=kb)
         else:
             await message.answer(
                 "✌️ <b>С возвращением!</b>\n\n"
@@ -103,13 +74,13 @@ async def cmd_start(message: types.Message, command: CommandObject):
             )
 
 
-@router.callback_query(F.data.startswith("user_posts_"))
+@router.callback_query(F.data.regexp(r"^user_posts_\d{1,16}(_\d{1,6})?$"))
 async def cb_user_posts(query: CallbackQuery):
     parts = query.data.split("_")
     user_id = int(parts[2])
     page = int(parts[3]) if len(parts) > 3 else 1
 
-    text, kb, error = await get_user_posts_payload(user_id, page)
+    text, kb, error = await get_user_posts_payload(user_id, query.from_user.id, query.message.chat, page)
     if error:
         await query.answer(error, show_alert=True)
         return
@@ -122,57 +93,58 @@ async def cb_user_posts(query: CallbackQuery):
     await query.answer()
 
 @router.message(Command("posts"))
-@router.message(F.text == "📋 Мои посты")
+@router.message(F.chat.type == "private", F.text == "📋 Мои посты")
 async def cmd_posts(message: types.Message, command: CommandObject = None):
     target_user_id = message.from_user.id
 
     if command and command.args:
-        args_clean = command.args.strip()
-        if args_clean.isdigit():
-            target_user_id = int(args_clean)
+        target_user_id = parse_user_id(command.args)
+        if target_user_id is None:
+            return await message.answer("<i>❌ ID должен быть числом.</i>")
 
-    text, kb, error = await get_user_posts_payload(target_user_id, page=1)
+    text, kb, error = await get_user_posts_payload(target_user_id, message.from_user.id, message.chat)
     if error:
         return await message.answer(f"<i>{error}</i>")
 
     await message.answer(text, reply_markup=kb)
 
 
-async def get_user_posts_payload(user_id: int, page: int = 1):
+async def get_user_posts_payload(user_id: int, viewer_id: int, chat: types.Chat, page: int = 1):
     async with async_session_maker() as session:
         user = await session.get(User, user_id)
         if not user:
             return None, None, "Пользователь не найден"
+        if not await can_view_profile(user, viewer_id, chat):
+            return None, None, HIDDEN_NOTICE
 
-        result = await session.execute(
+        is_own = user_id == viewer_id and chat.type == "private"
+        condition = [Post.user_id == user_id]
+        condition.append(Post.status != "draft" if is_own else Post.status == "approved")
+
+        total_posts = await session.scalar(select(func.count(Post.id)).where(*condition))
+        total_pages = math.ceil(total_posts / POSTS_PER_PAGE)
+        page = max(1, min(page, total_pages))
+        posts = list(await session.scalars(
             select(Post)
-            .where(Post.user_id == user_id, Post.status == "approved")
-            .order_by(Post.created_at.desc())
-        )
-        posts = result.scalars().all()
+            .where(*condition)
+            .order_by(Post.created_at.desc(), Post.id.desc())
+            .offset((page - 1) * POSTS_PER_PAGE)
+            .limit(POSTS_PER_PAGE)
+        ))
 
     if not posts:
-        custom_emoji = html.custom_emoji("😑", "5424990921202612579")
-        return None, None, f"<i> {custom_emoji} У вас пока нет опубликованных постов. </i>"
-
-    total_posts = len(posts)
-    total_pages = math.ceil(total_posts / POSTS_PER_PAGE)
-
-    if page < 1:
-        page = 1
-    elif page > total_pages:
-        page = total_pages
-
-    start_idx = (page - 1) * POSTS_PER_PAGE
-    end_idx = start_idx + POSTS_PER_PAGE
-    current_page_posts = posts[start_idx:end_idx]
+        return None, None, "😑 Ты ещё ничего не присылал." if is_own else "😑 Опубликованных постов пока нет."
 
     buttons = []
-    for post in current_page_posts:
+    for post in posts:
         btn_text = f"#{post.id} · {post.created_at.strftime('%d.%m.%Y')}"
-        if post.channel_message_id:
-            post_link = f"https://t.me/{config.CHANNEL_USERNAME}/{post.channel_message_id}"
-            button = InlineKeyboardButton(text=btn_text, url=post_link)
+        if is_own:
+            btn_text = f"{STATUS_ICONS.get(post.status, '⏳')} {btn_text}"
+        link = get_post_link(post.channel_message_id)
+        if is_own:
+            button = InlineKeyboardButton(text=btn_text, callback_data=MyPostCallback(action="view", post_id=post.id).pack())
+        elif link:
+            button = InlineKeyboardButton(text=btn_text, url=link)
         else:
             button = InlineKeyboardButton(text=f"{btn_text} · (нет ссылки)", callback_data="ignore")
         buttons.append([button])
@@ -198,7 +170,13 @@ async def get_user_posts_payload(user_id: int, page: int = 1):
     ])
 
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-    text = f"📋 <b>Посты пользователя {html.quote(user.full_name)}</b> <i>(Стр. {page}/{total_pages})</i>:"
+    if is_own:
+        text = (
+            f"📋 <b>Твои посты</b> <i>(Стр. {page}/{total_pages})</i>:\n\n"
+            f"<i>⏳ на проверке · 🕓 в очереди · 🟢 опубликован · 🔴 отклонён · ↩️ отозван</i>"
+        )
+    else:
+        text = f"📋 <b>Посты пользователя {html.quote(user.full_name)}</b> <i>(Стр. {page}/{total_pages})</i>:"
 
     return text, kb, None
 
@@ -206,7 +184,7 @@ async def get_user_posts_payload(user_id: int, page: int = 1):
 async def cb_ignore(query: CallbackQuery):
     await query.answer()
 
-@router.callback_query(F.data.startswith("user_info_"))
+@router.callback_query(F.data.regexp(r"^user_info_\d{1,16}$"))
 async def cb_user_info(query: CallbackQuery):
     target_user_id = int(query.data.replace("user_info_", ""))
 
@@ -216,30 +194,15 @@ async def cb_user_info(query: CallbackQuery):
             await query.answer("Пользователь не найден", show_alert=True)
             return
 
-        username_text = f"@{html.quote(target_user.username)}" if target_user.username else "Не указано"
-        admin_status = "\n<b><i>👮🏻 Пользователь является администратором сообщества.</i></b>" if target_user.is_admin else ""
+        text, kb = await profile_view(target_user, query.from_user.id, query.message.chat)
 
-        public_text = (
-            f"👤 <b>ПРОФИЛЬ ПОЛЬЗОВАТЕЛЯ {html.quote(target_user.full_name)}</b>\n"
-            f"➖➖➖➖➖➖➖➖\n"
-            f"🆔 <b>ID:</b> {target_user.user_id}\n"
-            f"🏷 <b>Юзернейм:</b> {username_text}\n"
-            f"📝 <b>О себе:</b> {html.quote(target_user.description or 'Не указано')}\n"
-            f"➖➖➖➖➖➖➖➖\n"
-            f"📅 <b>Регистрация:</b> {target_user.created_at.strftime('%d.%m.%Y')}"
-            f"{admin_status}"
-        )
+    try:
+        await query.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
+    await query.answer()
 
-        await query.message.edit_text(
-            public_text,
-            reply_markup=get_profile_kb(
-                target_user_id=target_user.user_id,
-                target_is_admin=target_user.is_admin,
-                viewer_id=query.from_user.id
-            )
-        )
-
-@router.message((F.text == "❌ Вернуться в меню") | (F.text == "⬅️ Назад"))
+@router.message(F.chat.type == "private", F.text.in_({"❌ Вернуться в меню", "⬅️ Назад"}))
 async def back_to_menu(message: types.Message, state: FSMContext):
     await state.clear()
     await message.answer("<i>😌 Вы вернулись в меню.</i>", reply_markup=get_main_reply_keyboard())
@@ -258,11 +221,13 @@ async def info(message: types.Message, bot: Bot):
 
 
 @router.message(Command("profile"))
-@router.message(F.text == "👤 Профиль")
+@router.message(F.chat.type == "private", F.text == "👤 Профиль")
 async def cmd_profile(message: types.Message, command: CommandObject = None):
     target_id = message.from_user.id
-    if command and command.args and command.args.isdigit():
-        target_id = int(command.args)
+    if command and command.args:
+        target_id = parse_user_id(command.args)
+        if target_id is None:
+            return await message.answer("<i>❌ ID должен быть числом.</i>")
 
     async with async_session_maker() as session:
         user = await session.get(User, target_id)
@@ -270,49 +235,44 @@ async def cmd_profile(message: types.Message, command: CommandObject = None):
         if not user:
              return await message.answer("<i>❌ Пользователь не найден.</i>")
 
-        desc = user.description if user.description else "Не заполнено"
+    if user.user_id != message.from_user.id or message.chat.type != "private":
+        text, kb = await profile_view(user, message.from_user.id, message.chat)
+        return await message.answer(text, reply_markup=kb)
 
-        safe_name = html.quote(user.full_name)
-        admin_status = "\n<b><i>👮🏻 Пользователь является администратором сообщества.</i></b>" if user.is_admin else ""
+    admin_status = "\n<b><i>👮🏻 Пользователь является администратором сообщества.</i></b>" if user.is_admin else ""
+    hidden_status = "\n<b><i>🙈 Профиль скрыт: другие видят только твоё имя.</i></b>" if user.is_hidden else ""
+    text = (
+        f"👤 <b>ТВОЙ ПРОФИЛЬ</b>\n"
+        f"➖➖➖➖➖➖➖➖\n"
+        f"🆔 <b>ID</b>: {user.user_id}\n"
+        f"🏷 <b>Имя:</b> {html.quote(user.full_name)}\n"
+        f"📝 <b>О себе:</b> {html.quote(user.description or 'Не заполнено')}\n"
+        f"➖➖➖➖➖➖➖➖\n"
+        f"📅 <b>Регистрация:</b> {user.created_at.strftime('%d.%m.%Y')}"
+        f"{admin_status}{hidden_status}\n\n\n"
+        f"👇 <i>Воспользуйся кнопками ниже, если хочешь изменить профиль.</i>"
+    )
+    await message.answer(text, reply_markup=get_edit_profile_kb(user.is_hidden))
 
-        safe_desc = html.quote(desc)
 
-        if user.user_id == message.from_user.id:
-            text = (
-                f"👤 <b>ТВОЙ ПРОФИЛЬ</b>\n"
-                f"➖➖➖➖➖➖➖➖\n"
-                f"🆔 <b>ID</b>: {user.user_id}\n"
-                f"🏷 <b>Имя:</b> {safe_name}\n"
-                f"📝 <b>О себе:</b> {safe_desc}\n"
-                f"➖➖➖➖➖➖➖➖\n"
-                f"📅 <b>Регистрация:</b> {user.created_at.strftime('%d.%m.%Y')}"
-                f"{admin_status}\n\n\n"
-                f"👇 <i>Воспользуйся кнопками ниже, если хочешь изменить профиль.</i>"
-            )
-            return await message.answer(text, reply_markup=get_edit_profile_kb())
+@router.message(F.chat.type == "private", F.text.in_({HIDE_PROFILE, SHOW_PROFILE}))
+async def toggle_hidden(message: types.Message):
+    hide = message.text == HIDE_PROFILE
+    async with async_session_maker() as session:
+        await session.execute(update(User).where(User.user_id == message.from_user.id).values(is_hidden=hide))
+        await session.commit()
 
-        else:
-            username_text = f"@{html.quote(user.username)}" if user.username else "Не указано"
-            text = (
-                f"👤 <b>ПРОФИЛЬ ПОЛЬЗОВАТЕЛЯ {safe_name}</b>\n"
-                f"➖➖➖➖➖➖➖➖\n"
-                f"🆔 <b>ID:</b> {user.user_id}\n"
-                f"🏷 <b>Юзернейм:</b> {username_text}\n"
-                f"📝 <b>О себе:</b> {safe_desc}\n"
-                f"➖➖➖➖➖➖➖➖\n"
-                f"📅 <b>Регистрация:</b> {user.created_at.strftime('%d.%m.%Y')}"
-                f"{admin_status}"
-            )
-            return await message.answer(
-                text,
-                reply_markup=get_profile_kb(
-                    target_user_id=user.user_id,
-                    target_is_admin=user.is_admin,
-                    viewer_id=message.from_user.id
-                )
-            )
+    if hide:
+        text = (
+            "<b>🙈 Профиль скрыт.</b>\n\n"
+            "<i>По ссылке из канала теперь видно только твоё имя. "
+            "Под постами оно остаётся, при желании его можно изменить.</i>"
+        )
+    else:
+        text = "<b>👁 Профиль снова виден всем.</b>"
+    await message.answer(text, reply_markup=get_edit_profile_kb(hide))
 
-@router.message(F.text == "👤 Изменить имя")
+@router.message(F.chat.type == "private", F.text == "👤 Изменить имя")
 @router.message(F.chat.type == "private", Command("set_name"))
 async def start_new_name(message: types.Message, state: FSMContext):
     await message.answer(
@@ -321,7 +281,7 @@ async def start_new_name(message: types.Message, state: FSMContext):
     )
     await state.set_state(UserState.set_username)
 
-@router.message(F.text == "✏️ Изменить описание")
+@router.message(F.chat.type == "private", F.text == "✏️ Изменить описание")
 @router.message(F.chat.type == "private", Command("set_desc"))
 async def start_set_desc(message: types.Message, state: FSMContext):
     await message.answer(
@@ -336,7 +296,15 @@ async def process_username(message: types.Message, state: FSMContext):
         await message.answer("❌ Пришлите текст.")
         return
 
-    new_username = message.text
+    new_username = clean_name(message.text)
+
+    if not is_visible(new_username):
+        await message.answer("❌ Имя не может быть пустым или невидимым.")
+        return
+
+    if RESERVED_NAME.search(new_username) and not await is_admin(message.from_user.id):
+        await message.answer("❌ Это имя похоже на служебное. Выбери другое.")
+        return
 
     if len(new_username) > 20:
         await message.answer("😭 Вы ввели слишком длинное имя!\n<i>Максимальное кол-во символов: 20</i>")
@@ -349,7 +317,7 @@ async def process_username(message: types.Message, state: FSMContext):
 
     await message.answer(
         f"<b>✅ Имя обновлено!</b>\n\n<i>Теперь оно:</i>\n{html.quote(new_username)}",
-        reply_markup=get_edit_profile_kb()
+        reply_markup=get_edit_profile_kb(await is_profile_hidden(message.from_user.id))
     )
     await state.clear()
 
@@ -372,9 +340,14 @@ async def process_description(message: types.Message, state: FSMContext):
 
     await message.answer(
         f"<b>✅ Описание обновлено!</b>\n\n<i>Теперь оно:</i>\n{html.quote(new_desc)}",
-        reply_markup=get_edit_profile_kb()
+        reply_markup=get_edit_profile_kb(await is_profile_hidden(message.from_user.id))
     )
     await state.clear()
+
+async def is_profile_hidden(user_id: int) -> bool:
+    async with async_session_maker() as session:
+        user = await session.get(User, user_id)
+        return bool(user and user.is_hidden)
 
 def get_uptime_str():
     now = datetime.now()

@@ -3,5 +3,7 @@ __pycache__/
 venv/
 .venv/
 *.db
+*.db-*
+*.db.*
 .idea/
 .vscode/

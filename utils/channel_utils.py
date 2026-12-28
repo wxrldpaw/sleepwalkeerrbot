@@ -1,45 +1,74 @@
 from aiogram import Bot
-from aiogram.types import InputMediaPhoto, InputMediaVideo, InputMediaDocument
+from aiogram.types import InputMediaPhoto, InputMediaVideo, InputMediaDocument, Message
 from aiogram import html
 
 from config import config
 from database.models import Post, User
+from utils.text import MAX_SIGNATURE_NAME, cut
 
-async def send_post_to_channel(bot: Bot, post: Post, author: User) -> int | None:
+INPUT_MEDIA = {
+    "photo": InputMediaPhoto,
+    "video": InputMediaVideo,
+    "document": InputMediaDocument,
+}
 
-    if not config.CHANNEL_ID:
-        print("❌ Ошибка: Не указан CHANNEL_ID в конфиге")
-        return None
 
-    post_caption = post.caption if post.caption else ""
-    safe_caption = html.quote(post_caption)
+def post_caption_html(post: Post) -> str:
+    return post.caption_html or html.quote(post.caption or "")
 
+
+def build_channel_caption(post: Post, author: User) -> str:
+    name = html.quote(cut(author.full_name, MAX_SIGNATURE_NAME))
     if config.BOT_USERNAME:
-        bot_link = f"https://t.me/{config.BOT_USERNAME}?start=info_{author.user_id}"
-        author_signature = f"\n👤<a href='{bot_link}'>{html.quote(author.full_name)}</a>"
-    else:
-        author_signature = f"\n👤{html.quote(author.full_name)}"
+        name = f"<a href='https://t.me/{config.BOT_USERNAME}?start=post_{post.id}'>{name}</a>"
+    return f"{post_caption_html(post)}\n👤{name}"
 
-    full_caption = safe_caption + author_signature
 
-    media_group = []
+async def send_media_messages(
+    bot: Bot, chat_id: int, media: list[dict], caption: str | None = None, request_timeout: int | None = None
+) -> list[Message]:
+    if len(media) == 1:
+        item = media[0]
+        file = item.get("upload") or item["file_id"]
+        options = {"caption": caption, "request_timeout": request_timeout, **item.get("options", {})}
+        if item["type"] != "document":
+            options["has_spoiler"] = item.get("spoiler") or None
+        match item["type"]:
+            case "photo":
+                return [await bot.send_photo(chat_id, file, **options)]
+            case "video":
+                return [await bot.send_video(chat_id, file, **options)]
+            case "animation":
+                return [await bot.send_animation(chat_id, file, **options)]
+            case _:
+                return [await bot.send_document(chat_id, file, **options)]
 
-    for i, item in enumerate(post.media_content):
-        media = None
-        cap = full_caption if i == 0 else None
-        if item['type'] == 'photo':
-            media = InputMediaPhoto(media=item['file_id'], caption=cap)
-        elif item['type'] == 'video':
-            media = InputMediaVideo(media=item['file_id'], caption=cap)
-        elif item['type'] == 'document':
-            media = InputMediaDocument(media=item['file_id'], caption=cap)
+    group = []
+    for index, item in enumerate(media):
+        options = dict(item.get("options", {}))
+        if item.get("spoiler") and item["type"] != "document":
+            options["has_spoiler"] = True
+        group.append(INPUT_MEDIA[item["type"]](
+            media=item.get("upload") or item["file_id"],
+            caption=caption if index == 0 else None,
+            **options
+        ))
+    return await bot.send_media_group(chat_id=chat_id, media=group, request_timeout=request_timeout)
 
-        if media:
-            media_group.append(media)
 
-    if media_group:
-        messages = await bot.send_media_group(chat_id=config.CHANNEL_ID, media=media_group)
-        return messages[0].message_id
+async def send_media(bot: Bot, chat_id: int, media: list[dict], caption: str | None = None) -> int:
+    messages = await send_media_messages(bot, chat_id, media, caption)
+    return messages[0].message_id
 
-    sent_message = await bot.send_message(chat_id=config.CHANNEL_ID, text=full_caption)
-    return sent_message.message_id
+
+async def send_post(bot: Bot, chat_id: int, post: Post, author: User) -> int:
+    caption = build_channel_caption(post, author)
+    if post.media_content:
+        return await send_media(bot, chat_id, post.media_content, caption)
+
+    message = await bot.send_message(chat_id=chat_id, text=caption)
+    return message.message_id
+
+
+async def send_post_to_channel(bot: Bot, post: Post, author: User) -> int:
+    return await send_post(bot, config.CHANNEL_ID, post, author)

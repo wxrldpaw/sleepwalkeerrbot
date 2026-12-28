@@ -1,12 +1,23 @@
+import logging
+
 from aiogram import F, types, Router, Bot, html
+from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from keyboards.reply import get_help_kb, get_main_reply_keyboard, get_back_kb
 from states import UserState
 from config import config
 from typing import Union
+from utils.limits import RateLimiter
+from utils.text import tg_len
 
+
+logger = logging.getLogger(__name__)
 
 router = Router()
+router.message.filter(F.chat.type == "private")
+
+MAX_SUPPORT_TEXT = 3500
+support_limiter = RateLimiter(limit=8, period=600)
 
 @router.message(F.text == "✝️ Нужна помощь!")
 async def cmd_help(msg: types.Message):
@@ -36,6 +47,18 @@ async def proccess_user_msg_to_moderation(msg: types.Message, state: FSMContext,
         await msg.answer("<b>❌ Пожалуйста, отправьте текстовое сообщение.</b>")
         return
     
+    if tg_len(msg.text) > MAX_SUPPORT_TEXT:
+        await msg.answer(f"<b>❌ Слишком длинное сообщение.</b>\n<i>Максимум символов: {MAX_SUPPORT_TEXT}</i>")
+        return
+
+    if not support_limiter.allow(msg.from_user.id):
+        await msg.answer(
+            "<b>🐢 Слишком много сообщений подряд.</b>\n<i>Модераторы уже всё видят. Попробуй через несколько минут.</i>",
+            reply_markup=get_main_reply_keyboard()
+        )
+        await state.clear()
+        return
+
     user_text = html.quote(msg.text)
     user_name = html.quote(msg.from_user.full_name)
     user_link = f"tg://user?id={msg.from_user.id}"
@@ -52,9 +75,9 @@ async def proccess_user_msg_to_moderation(msg: types.Message, state: FSMContext,
     try:
         await bot.send_message(chat_id=config.MODERATION_CHAT_ID, text=text_to_admin)
         await msg.answer("<b>🍄 Ваше сообщение отправлено модераторам.</b>", reply_markup=get_main_reply_keyboard())
-    except Exception as e:
-        await msg.answer("<b>❌ Ошибка отправки. Попробуйте позже.</b>")
-        print(f"Ошибка поддержки: {e}")
+    except TelegramAPIError:
+        logger.exception("Не удалось передать сообщение в поддержку")
+        await msg.answer("<b>❌ Ошибка отправки. Попробуйте позже.</b>", reply_markup=get_main_reply_keyboard())
 
     await state.clear()
 

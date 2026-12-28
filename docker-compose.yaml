@@ -1,6 +1,6 @@
 services:
   bot:
-    image: sakkkurai/sleepwalkeerrbot:2.9.0
+    image: sakkkurai/sleepwalkeerrbot:3.0.0
     restart: always
 
     env_file: .env
