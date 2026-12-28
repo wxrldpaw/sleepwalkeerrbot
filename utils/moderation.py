@@ -3,7 +3,7 @@ from collections.abc import Awaitable
 from datetime import datetime
 
 from aiogram import Bot, html
-from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramNetworkError
 from aiogram.types import InlineKeyboardMarkup, Message, User as TelegramUser
 
 from config import config
@@ -72,6 +72,8 @@ async def publish_post(bot: Bot, post_id: int, admin: TelegramUser | None = None
     except Exception as e:
         logger.exception("Пост #%s не опубликован", post_id)
         await transition(post_id, ("publishing",), previous_status)
+        if isinstance(e, TelegramNetworkError):
+            return "Telegram не ответил. Проверь канал: пост мог всё-таки выйти."
         return f"Ошибка отправки в канал: {e}"
 
     await transition(

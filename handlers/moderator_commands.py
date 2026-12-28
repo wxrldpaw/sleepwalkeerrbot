@@ -1,143 +1,149 @@
-from datetime import datetime
+import math
 
-from aiogram import Bot, F, Router, html
-from aiogram.filters import Command, CommandObject
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import func, select
 
 from config import config
 from database.core import async_session_maker
-from database.models import BanLog, ModLog, Post, User
+from database.models import Post, User
 from handlers.moderation import CanModerate
+from keyboards.inline import QueueCallback
 from utils.admin_utils import send_post_to_moderation
-from utils.text import cut, parse_user_id
+from utils.post_locks import acquire, busy_text, holder, release
+from utils.post_service import get_post
+from utils.text import cut, cut_alert
 from utils.timefmt import format_local
 
 router = Router()
 router.message.filter(F.chat.id == config.MODERATION_CHAT_ID)
 
-RESEND_BATCH = 5
+QUEUE_PAGE = 6
 LIST_LIMIT = 15
+FOREIGN_MENU = "Это меню открыл другой модератор. Открой своё: /queue"
 
-ACTION_NAMES = {
-    "approve": "🟢 публикация",
-    "reject": "🔴 отказ",
-    "edit": "✏️ правка текста",
-    "schedule": "🕓 в очередь",
-    "unqueue": "↩️ из очереди",
-    "ban": "🔨 бан",
-    "unban": "✅ разбан",
-}
+_sending: set[int] = set()
 
 
-@router.message(Command("queue"))
-async def cmd_queue(message: Message):
+async def queue_view(owner_id: int, page: int) -> tuple[str, InlineKeyboardMarkup | None]:
     async with async_session_maker() as session:
         total = await session.scalar(select(func.count(Post.id)).where(Post.status == "pending"))
-        pending = list(await session.scalars(
-            select(Post).where(Post.status == "pending").order_by(Post.id).limit(LIST_LIMIT)
-        ))
+        pages = max(1, math.ceil(total / QUEUE_PAGE))
+        page = max(1, min(page, pages))
+        pending = (await session.execute(
+            select(Post, User.full_name)
+            .join(User, User.user_id == Post.user_id)
+            .where(Post.status == "pending")
+            .order_by(Post.id)
+            .offset((page - 1) * QUEUE_PAGE)
+            .limit(QUEUE_PAGE)
+        )).all()
         scheduled = list(await session.scalars(
             select(Post).where(Post.status == "scheduled").order_by(Post.scheduled_at).limit(LIST_LIMIT)
         ))
 
     lines = [f"<b>⏳ Ждут решения: {total}</b>"]
-    lines += [f"#{post.id} · прислан {format_local(post.created_at)}" for post in pending]
-    if total > len(pending):
-        lines.append(f"…и ещё {total - len(pending)}")
+    if pending:
+        lines.append("<i>Выбери пост, и я пришлю его карточку.</i>")
     lines.append("\n<b>🕓 Запланированы:</b>" if scheduled else "\n<i>Запланированных постов нет.</i>")
-    lines += [f"#{post.id} · выйдет {format_local(post.scheduled_at)}" for post in scheduled]
+    lines += [f"#post_{post.id} · выйдет {format_local(post.scheduled_at)}" for post in scheduled]
+    if not pending:
+        return "\n".join(lines), None
 
-    await message.answer("\n".join(lines), reply_markup=resend_keyboard(0) if pending else None)
+    def button(text: str, action: str, target_page: int, post_id: int = 0) -> InlineKeyboardButton:
+        data = QueueCallback(action=action, owner_id=owner_id, page=target_page, post_id=post_id)
+        return InlineKeyboardButton(text=text, callback_data=data.pack())
+
+    rows = []
+    for post, name in pending:
+        lock = holder(post.id)
+        mark = "🔒 " if lock and lock.user_id != owner_id else ""
+        title = f"{mark}#{post.id} · {post.created_at:%d.%m} · 📎{len(post.media_content)} · {cut(name, 25)}"
+        rows.append([button(title, "send", page, post.id)])
+    if pages > 1:
+        rows.append([
+            button("⬅️", "page", page - 1 if page > 1 else pages),
+            button(f"{page}/{pages}", "page", page),
+            button("➡️", "page", page + 1 if page < pages else 1),
+        ])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def resend_keyboard(after_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=f"📨 Прислать карточки (до {RESEND_BATCH})", callback_data=f"resend_{after_id}")
-    ]])
+async def show_queue(query: CallbackQuery, callback_data: QueueCallback, bot: Bot) -> None:
+    text, keyboard = await queue_view(callback_data.owner_id, callback_data.page)
+    try:
+        await bot.edit_message_text(
+            text, chat_id=query.message.chat.id, message_id=query.message.message_id, reply_markup=keyboard
+        )
+    except TelegramBadRequest:
+        pass
 
 
-@router.callback_query(F.data.regexp(r"^resend_\d{1,15}$"), CanModerate())
-async def resend_cards(query: CallbackQuery, bot: Bot):
-    after_id = int(query.data.removeprefix("resend_"))
-    async with async_session_maker() as session:
-        post_ids = list(await session.scalars(
-            select(Post.id)
-            .where(Post.status == "pending", Post.id > after_id)
-            .order_by(Post.id)
-            .limit(RESEND_BATCH + 1)
-        ))
+@router.message(Command("queue"))
+async def cmd_queue(message: Message):
+    text, keyboard = await queue_view(message.from_user.id, 1)
+    await message.answer(text, reply_markup=keyboard)
 
-    await query.answer("Отправляю..." if post_ids else "Больше постов нет", show_alert=not post_ids)
-    if not post_ids:
+
+@router.callback_query(QueueCallback.filter(), ~CanModerate())
+async def deny_queue(query: CallbackQuery):
+    await query.answer("⛔ Модерировать посты могут только админы.", show_alert=True)
+
+
+@router.callback_query(QueueCallback.filter(F.action == "page"))
+async def turn_queue_page(query: CallbackQuery, callback_data: QueueCallback, bot: Bot):
+    if callback_data.owner_id != query.from_user.id:
+        await query.answer(FOREIGN_MENU, show_alert=True)
+        return
+    await show_queue(query, callback_data, bot)
+    await query.answer()
+
+
+@router.callback_query(QueueCallback.filter(F.action == "send"))
+async def send_queue_card(query: CallbackQuery, callback_data: QueueCallback, bot: Bot):
+    if callback_data.owner_id != query.from_user.id:
+        await query.answer(FOREIGN_MENU, show_alert=True)
         return
 
-    batch = post_ids[:RESEND_BATCH]
-    failed = [post_id for post_id in batch if not await send_post_to_moderation(bot, post_id)]
-    text = f"📨 Отправлено карточек: {len(batch) - len(failed)}."
-    if failed:
-        text += "\n⚠️ Не удалось: " + ", ".join(f"#{post_id}" for post_id in failed)
-    has_more = len(post_ids) > RESEND_BATCH
-    await bot.send_message(
-        config.MODERATION_CHAT_ID, text,
-        reply_markup=resend_keyboard(batch[-1]) if has_more else None
-    )
+    post_id = callback_data.post_id
+    if post_id in _sending:
+        await query.answer()
+        return
+
+    _sending.add(post_id)
+    try:
+        await deliver_card(query, callback_data, bot)
+    finally:
+        _sending.discard(post_id)
 
 
-@router.message(Command("history"))
-async def cmd_history(message: Message, command: CommandObject):
-    user_id = None
-    if command.args:
-        user_id = parse_user_id(command.args)
-        if user_id is None:
-            await message.answer("<b>⚠️ Использование:</b> <code>/history [ID]</code>")
-            return
+async def deliver_card(query: CallbackQuery, callback_data: QueueCallback, bot: Bot) -> None:
+    post_id = callback_data.post_id
+    post, _ = await get_post(post_id)
+    if not post or post.status != "pending":
+        await query.answer("Пост уже обработан", show_alert=True)
+        await show_queue(query, callback_data, bot)
+        return
+    if not acquire(post_id, query.from_user):
+        await query.answer(cut_alert(busy_text(post_id)), show_alert=True)
+        return
 
-    actions = select(ModLog).order_by(ModLog.id.desc()).limit(LIST_LIMIT)
-    bans = select(BanLog).order_by(BanLog.id.desc()).limit(LIST_LIMIT)
-    header = "<b>📜 Последние действия модераторов</b>"
-
-    async with async_session_maker() as session:
-        if user_id is not None:
-            user = await session.get(User, user_id)
-            if not user:
-                await message.answer("<b>❌ Пользователь с таким ID не найден в базе.</b>")
-                return
-            actions = actions.where(ModLog.user_id == user_id)
-            bans = bans.where(BanLog.user_id == user_id)
-
-            counts = dict((await session.execute(
-                select(Post.status, func.count()).where(Post.user_id == user_id).group_by(Post.status)
-            )).all())
-            banned = user.banned_reason is not None and (
-                user.banned_until is None or user.banned_until > datetime.utcnow()
+    await query.answer()
+    if not await send_post_to_moderation(bot, post_id):
+        release(post_id, query.from_user.id)
+        await bot.send_message(config.MODERATION_CHAT_ID, f"⚠️ Не удалось прислать пост #post_{post_id}.")
+        return
+    if post.moderation_message_id:
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=config.MODERATION_CHAT_ID, message_id=post.moderation_message_id, reply_markup=None
             )
-            header = (
-                f"<b>📜 История: {html.quote(user.full_name)}</b> (<code>{user_id}</code>)\n"
-                f"Опубликовано: {counts.get('approved', 0)}, отклонено: {counts.get('rejected', 0)}, "
-                f"ждут: {counts.get('pending', 0) + counts.get('scheduled', 0)}\n"
-                f"Сейчас забанен: {'да' if banned else 'нет'}"
-            )
+        except TelegramBadRequest:
+            pass
 
-        events = [
-            (row.created_at, row.action, row.admin_name, row.user_id, row.post_id, row.details)
-            for row in await session.scalars(actions)
-        ] + [
-            (row.ban_time, "ban", row.banned_by_admin_name, row.user_id, None, row.reason)
-            for row in await session.scalars(bans)
-        ]
 
-    events.sort(key=lambda event: event[0], reverse=True)
-    lines = []
-    for moment, action, admin_name, target_id, post_id, details in events[:LIST_LIMIT]:
-        line = f"{format_local(moment)} · {ACTION_NAMES.get(action, action)}"
-        if post_id:
-            line += f" #{post_id}"
-        if user_id is None and target_id:
-            line += f" · <code>{target_id}</code>"
-        line += f" · {html.quote(cut(admin_name or 'по расписанию', 40))}"
-        if details:
-            line += f"\n   <i>{html.quote(cut(details, 80))}</i>"
-        lines.append(line)
-
-    await message.answer(f"{header}\n\n" + ("\n".join(lines) or "<i>Записей пока нет.</i>"))
+@router.callback_query(F.data.startswith("resend_"))
+async def outdated_queue(query: CallbackQuery):
+    await query.answer("Это меню устарело. Открой новое: /queue", show_alert=True)

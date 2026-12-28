@@ -16,6 +16,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from states import UserState
 from utils.access import is_admin
 from utils.profile import HIDDEN_NOTICE, can_view_profile, profile_view
+from utils.menu import edit_menu
 from utils.text import RESERVED_NAME, clean_name, is_visible, parse_user_id
 from datetime import datetime
 from keyboards.inline import MyPostCallback, get_github_kb, get_post_link
@@ -26,10 +27,18 @@ import time
 router = Router()
 BOT_START_TIME = datetime.now()
 POSTS_PER_PAGE = 5
+FOREIGN_MENU = "Это меню открыл другой человек. Отправь команду сам, чтобы получить своё."
 STATUS_ICONS = {"pending": "⏳", "scheduled": "🕓", "approved": "🟢", "rejected": "🔴", "withdrawn": "↩️"}
 psutil.cpu_percent(interval=None)
 _proc = psutil.Process(os.getpid())
 _proc.cpu_percent(interval=None)
+
+def is_foreign_menu(query: CallbackQuery) -> bool:
+    if query.message.chat.type == "private":
+        return False
+    request = getattr(query.message, "reply_to_message", None)
+    return bool(request and request.from_user and request.from_user.id != query.from_user.id)
+
 
 @router.message(F.chat.type == "private", CommandStart())
 async def cmd_start(message: types.Message, command: CommandObject, is_new_user: bool = False):
@@ -76,6 +85,10 @@ async def cmd_start(message: types.Message, command: CommandObject, is_new_user:
 
 @router.callback_query(F.data.regexp(r"^user_posts_\d{1,16}(_\d{1,6})?$"))
 async def cb_user_posts(query: CallbackQuery):
+    if is_foreign_menu(query):
+        await query.answer(FOREIGN_MENU, show_alert=True)
+        return
+
     parts = query.data.split("_")
     user_id = int(parts[2])
     page = int(parts[3]) if len(parts) > 3 else 1
@@ -86,7 +99,7 @@ async def cb_user_posts(query: CallbackQuery):
         return
 
     try:
-        await query.message.edit_text(text, reply_markup=kb)
+        await edit_menu(query, text, kb)
     except TelegramBadRequest:
         pass
 
@@ -106,7 +119,10 @@ async def cmd_posts(message: types.Message, command: CommandObject = None):
     if error:
         return await message.answer(f"<i>{error}</i>")
 
-    await message.answer(text, reply_markup=kb)
+    if message.chat.type == "private":
+        await message.answer(text, reply_markup=kb)
+    else:
+        await message.reply(text, reply_markup=kb)
 
 
 async def get_user_posts_payload(user_id: int, viewer_id: int, chat: types.Chat, page: int = 1):
@@ -139,9 +155,9 @@ async def get_user_posts_payload(user_id: int, viewer_id: int, chat: types.Chat,
     for post in posts:
         btn_text = f"#{post.id} · {post.created_at.strftime('%d.%m.%Y')}"
         if is_own:
-            btn_text = f"{STATUS_ICONS.get(post.status, '⏳')} {btn_text}"
+            btn_text = f"{STATUS_ICONS.get(post.status, '⏳')} | {btn_text}"
         link = get_post_link(post.channel_message_id)
-        if is_own:
+        if chat.type == "private" or chat.id == config.MODERATION_CHAT_ID:
             button = InlineKeyboardButton(text=btn_text, callback_data=MyPostCallback(action="view", post_id=post.id).pack())
         elif link:
             button = InlineKeyboardButton(text=btn_text, url=link)
@@ -172,7 +188,8 @@ async def get_user_posts_payload(user_id: int, viewer_id: int, chat: types.Chat,
     kb = InlineKeyboardMarkup(inline_keyboard=buttons)
     if is_own:
         text = (
-            f"📋 <b>Твои посты</b> <i>(Стр. {page}/{total_pages})</i>:\n\n"
+            f"📋 <b>Твои посты</b> <i>(Стр. {page}/{total_pages})</i>:\n"
+            f"<i>👀 Нажми на пост, чтобы посмотреть его.</i>\n\n"
             f"<i>⏳ на проверке · 🕓 в очереди · 🟢 опубликован · 🔴 отклонён · ↩️ отозван</i>"
         )
     else:
@@ -186,6 +203,10 @@ async def cb_ignore(query: CallbackQuery):
 
 @router.callback_query(F.data.regexp(r"^user_info_\d{1,16}$"))
 async def cb_user_info(query: CallbackQuery):
+    if is_foreign_menu(query):
+        await query.answer(FOREIGN_MENU, show_alert=True)
+        return
+
     target_user_id = int(query.data.replace("user_info_", ""))
 
     async with async_session_maker() as session:
@@ -197,7 +218,7 @@ async def cb_user_info(query: CallbackQuery):
         text, kb = await profile_view(target_user, query.from_user.id, query.message.chat)
 
     try:
-        await query.message.edit_text(text, reply_markup=kb)
+        await edit_menu(query, text, kb)
     except TelegramBadRequest:
         pass
     await query.answer()
@@ -237,10 +258,13 @@ async def cmd_profile(message: types.Message, command: CommandObject = None):
 
     if user.user_id != message.from_user.id or message.chat.type != "private":
         text, kb = await profile_view(user, message.from_user.id, message.chat)
-        return await message.answer(text, reply_markup=kb)
+        if message.chat.type == "private":
+            return await message.answer(text, reply_markup=kb)
+        return await message.reply(text, reply_markup=kb)
 
     admin_status = "\n<b><i>👮🏻 Пользователь является администратором сообщества.</i></b>" if user.is_admin else ""
-    hidden_status = "\n<b><i>🙈 Профиль скрыт: другие видят только твоё имя.</i></b>" if user.is_hidden else ""
+    visible = "твоё имя и что ты админ" if user.is_admin else "твоё имя"
+    hidden_status = f"\n<b><i>🙈 Профиль скрыт: другие видят только {visible}.</i></b>" if user.is_hidden else ""
     text = (
         f"👤 <b>ТВОЙ ПРОФИЛЬ</b>\n"
         f"➖➖➖➖➖➖➖➖\n"
@@ -263,10 +287,11 @@ async def toggle_hidden(message: types.Message):
         await session.commit()
 
     if hide:
+        visible = "твоё имя и что ты админ" if await is_admin(message.from_user.id) else "твоё имя"
         text = (
             "<b>🙈 Профиль скрыт.</b>\n\n"
-            "<i>По ссылке из канала теперь видно только твоё имя. "
-            "Под постами оно остаётся, при желании его можно изменить.</i>"
+            f"<i>По ссылке из канала теперь видно только {visible}. "
+            "Под постами имя остаётся, при желании его можно изменить.</i>"
         )
     else:
         text = "<b>👁 Профиль снова виден всем.</b>"

@@ -51,13 +51,13 @@ async def convert_files(message: types.Message, media: list[dict], folder: Path)
         return media, "Файл больше 20 МБ, такой бот не может обработать"
 
     converted = []
-    async with ProgressMessage(message.bot, message.chat.id, "🛠 Готовлю файлы", len(documents)) as progress:
+    async with ProgressMessage(message.bot, message.chat.id, "🛠 Подготовлено файлов", len(documents)) as progress:
         for index, item in enumerate(documents):
-            await progress.update(index, "Обрабатываю медиа")
+            await progress.update(index)
             try:
                 converted.append(await convert_document(message.bot, item, folder, index))
             except Exception as e:
-                logger.warning("Файл не преобразован: %s: %s", type(e).__name__, e)
+                logger.warning("Файл не преобразован: %s", type(e).__name__)
                 return media, "Не получилось преобразовать файл"
     return converted, None
 
@@ -78,7 +78,7 @@ async def send_preview(message: types.Message, post: Post, author: User, media: 
 
 async def show_preview(message: types.Message, state: FSMContext, post_id: int) -> None:
     post, author = await get_post(post_id)
-    if not post or not author:
+    if not post or not author or post.user_id != message.from_user.id:
         await message.answer("<i>Ошибка. Пост не найден.</i>", reply_markup=get_main_reply_keyboard())
         await state.clear()
         return
@@ -96,7 +96,7 @@ async def show_preview(message: types.Message, state: FSMContext, post_id: int) 
             except (TelegramAPIError, ClientError, TimeoutError) as e:
                 if media is post.media_content:
                     raise
-                logger.warning("Преобразованные файлы не отправлены: %s", e)
+                logger.warning("Преобразованные файлы не отправлены: %s", type(e).__name__)
                 problem = "Не получилось преобразовать файл"
                 media = await send_preview(message, post, author, post.media_content)
         except (TelegramAPIError, ClientError, TimeoutError):
@@ -183,8 +183,17 @@ async def handle_media_submission(message: types.Message, state: FSMContext, alb
 @router.message(F.text == "❌ Отмена", UserState.submit_content)
 @router.message(F.text == "❌ Отмена", UserState.confirm_sending)
 async def cancel_submission(message: types.Message, state: FSMContext):
-    await discard_draft(state)
+    post_id = (await state.get_data()).get("current_post_id") or 0
+    is_deleted = await discard_draft(state)
     await state.clear()
+
+    post, _ = await get_post(post_id)
+    if not is_deleted and post and post.user_id == message.from_user.id:
+        await message.answer(
+            "<b>📤 Пост уже отправлен модераторам.</b>\n<i>Отозвать его можно в «👤 Профиль» → «📋 Мои посты».</i>",
+            reply_markup=get_main_reply_keyboard()
+        )
+        return
     await message.answer("<i>❌ Создание поста отменено.</i>", reply_markup=get_main_reply_keyboard())
 
 
@@ -207,7 +216,7 @@ async def process_post_description(message: types.Message, state: FSMContext):
     post_id = (await state.get_data()).get("current_post_id") or 0
     async with async_session_maker() as session:
         post = await session.get(Post, post_id)
-        if post:
+        if post and post.user_id == message.from_user.id and post.status == "draft":
             post.caption = message.text
             post.caption_html = message.html_text
             await session.commit()
@@ -224,17 +233,24 @@ async def wrong_description(message: types.Message):
 async def confirm_and_send(message: types.Message, state: FSMContext):
     post_id = (await state.get_data()).get("current_post_id") or 0
 
-    if not await transition(post_id, ("draft",), "pending"):
-        post, _ = await get_post(post_id)
-        if not post:
+    post, _ = await get_post(post_id)
+    is_own = post is not None and post.user_id == message.from_user.id
+    if not is_own or not await transition(post_id, ("draft",), "pending"):
+        if not is_own:
             await message.answer("<i>Ошибка. Пост не найден.</i>", reply_markup=get_main_reply_keyboard())
             await state.clear()
         return
 
-    post, _ = await get_post(post_id)
     files = len(post.media_content)
-    async with ProgressMessage(message.bot, message.chat.id, "📤 Отправляю модераторам", files) as progress:
+    async with ProgressMessage(message.bot, message.chat.id, "📤 Отправлено медиа", files) as progress:
         delivered = await send_post_to_moderation(message.bot, post_id, progress.update)
+
+    current_post_id = (await state.get_data()).get("current_post_id")
+    if not delivered and current_post_id != post_id:
+        await message.answer(
+            f"<b>⚠️ Пост #{post_id} сохранён, но модераторам пока не дошёл.</b>\n<i>Они увидят его в своей очереди.</i>"
+        )
+        return
 
     if not delivered:
         await transition(post_id, ("pending",), "draft")
@@ -245,10 +261,12 @@ async def confirm_and_send(message: types.Message, state: FSMContext):
         )
         return
 
-    await state.clear()
+    has_new_draft = current_post_id not in (None, post_id)
+    if not has_new_draft:
+        await state.clear()
     await message.answer(
         f"✅ <b>Пост #{post_id} успешно отправлен!</b>\n📎 Медиа отправлено: {files}/{files}\n<i>Спасибо, что присылаете контент! 😌</i>",
-        reply_markup=get_main_reply_keyboard()
+        reply_markup=None if has_new_draft else get_main_reply_keyboard()
     )
 
 

@@ -7,6 +7,7 @@ from keyboards.reply import get_help_kb, get_main_reply_keyboard, get_back_kb
 from states import UserState
 from config import config
 from typing import Union
+from utils.drafts import discard_draft
 from utils.limits import RateLimiter
 from utils.text import tg_len
 
@@ -32,6 +33,8 @@ async def contact_with_moder(event: Union[types.Message, types.CallbackQuery], s
 
     if isinstance(event, types.CallbackQuery):
         await event.answer()
+        await discard_draft(state)
+        await state.clear()
 
     await message.answer(
         "<b>🐙 Напишите ваше сообщение.</b>\n<i>Оно будет отправлено модераторам.</i>", 

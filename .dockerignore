@@ -12,4 +12,5 @@ venv/
 **/*.gz
 
 README.md
+COMMANDS.md
 banner.png

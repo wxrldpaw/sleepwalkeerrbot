@@ -9,14 +9,15 @@ from keyboards.inline import AdminCallback, get_ban_keyboard, get_card_keyboard,
 from utils.access import is_admin
 from utils.admin_utils import refresh_card, remember_card
 from utils.moderation import ban_user, log_action, notify_user, publish_post, reject_post
+from utils.post_locks import acquire, busy_text, release
 from utils.post_service import get_post, transition
 from utils.schedule import POSTPONED_TEXT, schedule_post
 from utils.text import cut, cut_alert
-from utils.timefmt import format_local
 
 router = Router()
 
 BAN_TERMS = {"ban_1d": 1, "ban_7d": 7, "ban_30d": 30, "ban_perm": None, "confirm_ban": None}
+KEEP_LOCK = {"reject", "ban_menu", "profile"}
 REJECT_REASONS = {
     "rej_none": None,
     "rej_nsfw": "NSFW или провокационный контент.",
@@ -39,6 +40,26 @@ async def deny_moderation(query: CallbackQuery):
     await query.answer("⛔ Модерировать посты могут только админы.", show_alert=True)
 
 
+class IsBusy(BaseFilter):
+    async def __call__(self, query: CallbackQuery, callback_data: AdminCallback) -> bool:
+        return not acquire(callback_data.post_id, query.from_user)
+
+
+@router.callback_query.middleware()
+async def release_after_decision(handler, query: CallbackQuery, data: dict):
+    try:
+        return await handler(query, data)
+    finally:
+        callback_data = data.get("callback_data")
+        if isinstance(callback_data, AdminCallback) and callback_data.action not in KEEP_LOCK:
+            release(callback_data.post_id, query.from_user.id)
+
+
+@router.callback_query(AdminCallback.filter(F.action != "profile"), IsBusy())
+async def deny_busy_post(query: CallbackQuery, callback_data: AdminCallback):
+    await query.answer(cut_alert(busy_text(callback_data.post_id)), show_alert=True)
+
+
 @router.callback_query(AdminCallback.filter(F.action == "profile"))
 async def admin_profile_handler(query: CallbackQuery, callback_data: AdminCallback):
     post, author = await get_post(callback_data.post_id)
@@ -46,11 +67,13 @@ async def admin_profile_handler(query: CallbackQuery, callback_data: AdminCallba
         await query.answer("Пост не найден", show_alert=True)
         return
 
+    hidden = "🙈 Профиль скрыт\n" if author.is_hidden else ""
     await query.answer(cut_alert(
         f"🆔 {author.user_id}\n"
         f"👤 {cut(author.full_name, 40)}\n"
         f"🔗 {'@' + author.username if author.username else 'нет юзернейма'}\n"
         f"📅 {author.created_at.strftime('%d.%m.%Y')}\n"
+        f"{hidden}"
         f"📝 {author.description or 'Не указано'}"
     ), show_alert=True)
 
@@ -59,14 +82,14 @@ async def admin_profile_handler(query: CallbackQuery, callback_data: AdminCallba
 async def admin_approve_handler(query: CallbackQuery, callback_data: AdminCallback, bot: Bot):
     await remember_card(callback_data.post_id, query.message.message_id)
     error = await publish_post(bot, callback_data.post_id, query.from_user)
-    await query.answer(cut_alert(error) if error else "🟢 Опубликовано", show_alert=bool(error))
+    await query.answer(cut_alert(error) if error else None, show_alert=bool(error))
 
 
 @router.callback_query(AdminCallback.filter(F.action == "queue"))
 async def admin_queue_handler(query: CallbackQuery, callback_data: AdminCallback, bot: Bot):
     await remember_card(callback_data.post_id, query.message.message_id)
-    slot, error = await schedule_post(bot, callback_data.post_id, query.from_user)
-    await query.answer(error or f"🕓 Выйдет {format_local(slot)}", show_alert=True)
+    _, error = await schedule_post(bot, callback_data.post_id, query.from_user)
+    await query.answer(error, show_alert=bool(error))
 
 
 @router.callback_query(AdminCallback.filter(F.action == "unqueue"))
@@ -81,7 +104,7 @@ async def admin_unqueue_handler(query: CallbackQuery, callback_data: AdminCallba
     await remember_card(post_id, query.message.message_id)
     await refresh_card(bot, post_id)
     await notify_user(bot, post.user_id, POSTPONED_TEXT.format(post_id=post_id))
-    await query.answer("↩️ Убран из очереди")
+    await query.answer()
 
 
 @router.callback_query(AdminCallback.filter(F.action == "reject"))
@@ -91,14 +114,14 @@ async def admin_reject_menu(query: CallbackQuery, callback_data: AdminCallback, 
         message_id=query.message.message_id,
         reply_markup=get_reject_keyboard(callback_data.post_id)
     )
-    await query.answer("Почему отклоняем?")
+    await query.answer()
 
 
 @router.callback_query(AdminCallback.filter(F.action.in_(REJECT_REASONS)))
 async def admin_reject_handler(query: CallbackQuery, callback_data: AdminCallback, bot: Bot):
     await remember_card(callback_data.post_id, query.message.message_id)
     error = await reject_post(bot, callback_data.post_id, query.from_user, REJECT_REASONS[callback_data.action])
-    await query.answer(error or "🔴 Отклонено", show_alert=bool(error))
+    await query.answer(error, show_alert=bool(error))
 
 
 @router.callback_query(AdminCallback.filter(F.action == "ban_menu"))
@@ -108,7 +131,7 @@ async def admin_ban_menu(query: CallbackQuery, callback_data: AdminCallback, bot
         message_id=query.message.message_id,
         reply_markup=get_ban_keyboard(callback_data.post_id)
     )
-    await query.answer("На сколько забанить автора?")
+    await query.answer()
 
 
 @router.callback_query(AdminCallback.filter(F.action.in_({"back", "cancel_ban"})))
@@ -132,7 +155,7 @@ async def admin_ban_execute(query: CallbackQuery, callback_data: AdminCallback, 
 
     days = BAN_TERMS[callback_data.action]
     until = datetime.utcnow() + timedelta(days=days) if days else None
-    error = await ban_user(bot, post.user_id, query.from_user, until, f"Пост #{post_id}")
+    error = await ban_user(bot, post.user_id, query.from_user, until, f"Пост #post_{post_id}")
     if error:
         await query.answer(cut_alert(error), show_alert=True)
         return

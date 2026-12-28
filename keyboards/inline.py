@@ -12,6 +12,16 @@ class AdminToggleCallback(CallbackData, prefix="admin_toggle"):
     user_id: int
     action: str
 
+class PromptCallback(CallbackData, prefix="modprompt"):
+    owner_id: int
+    post_id: int
+
+class QueueCallback(CallbackData, prefix="modqueue"):
+    action: str
+    owner_id: int
+    page: int
+    post_id: int = 0
+
 class MyPostCallback(CallbackData, prefix="mypost"):
     action: str
     post_id: int

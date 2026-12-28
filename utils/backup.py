@@ -39,7 +39,8 @@ async def send_backup(bot: Bot) -> None:
         await bot.send_document(
             config.ADMIN_ID,
             FSInputFile(archive),
-            caption=f"📦 <b>Бэкап базы данных</b>\n📅 {now:%d.%m.%Y %H:%M} · {size / 1024:.0f} КБ"
+            caption=f"📦 <b>Бэкап базы данных</b>\n📅 {now:%d.%m.%Y %H:%M} · {size / 1024:.0f} КБ",
+            disable_notification=True
         )
 
 

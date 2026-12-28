@@ -1,7 +1,7 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, SecretStr
 
-version = "3.0.0"
+version = "3.1"
 
 class Settings(BaseSettings):
 

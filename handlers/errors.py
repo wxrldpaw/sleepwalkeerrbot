@@ -32,7 +32,8 @@ async def error_handler(event: ErrorEvent, bot: Bot):
         return
 
     tb_lines = traceback.format_exception(type(exception), exception, exception.__traceback__)
-    tb_text = "".join(tb_lines)
+    token = config.BOT_TOKEN.get_secret_value()
+    tb_text = "".join(tb_lines).replace(token, "***")
 
     update_info = "Не удалось определить апдейт"
     if event.update.message:
@@ -48,7 +49,7 @@ async def error_handler(event: ErrorEvent, bot: Bot):
         f"➖➖➖➖➖➖➖➖➖➖\n"
         f"🔍 Контекст: {update_info}\n\n"
         f"❌ Тип ошибки:{html.quote(type(exception).__name__)}\n"
-        f"💬 Описание: {html.quote(str(exception))}\n\n"
+        f"💬 Описание: {html.quote(str(exception).replace(token, '***'))}\n\n"
         f"📋 Стек вызовов:"
     )
 

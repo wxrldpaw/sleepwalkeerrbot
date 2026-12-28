@@ -17,7 +17,7 @@ from utils.timefmt import format_local
 
 logger = logging.getLogger(__name__)
 
-Progress = Callable[[int, str], Awaitable[None]]
+Progress = Callable[[int], Awaitable[None]]
 
 STATUS_FOOTERS = {
     "rejected": "🔴 <b>ОТКЛОНЕНО</b>",
@@ -60,7 +60,7 @@ async def build_card_text(post: Post, author: User, admin_name: str | None = Non
     return text
 
 
-async def skip_progress(done: int, stage: str) -> None:
+async def skip_progress(done: int) -> None:
     pass
 
 
@@ -69,15 +69,12 @@ async def send_post_to_moderation(bot: Bot, post_id: int, progress: Progress = s
     if not post or not author:
         return False
 
-    async def on_file(index: int) -> None:
-        await progress(index, "Обрабатываю медиа")
-
-    await save_fingerprints(bot, post, on_file)
+    await save_fingerprints(bot, post, progress)
 
     try:
         reply_to = None
         if post.media_content:
-            await progress(len(post.media_content), "Передаю модераторам")
+            await progress(len(post.media_content))
             media_message_id = await send_media(bot, config.MODERATION_CHAT_ID, post.media_content)
             reply_to = ReplyParameters(message_id=media_message_id, allow_sending_without_reply=True)
 

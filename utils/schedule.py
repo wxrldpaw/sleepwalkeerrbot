@@ -1,15 +1,17 @@
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta
 
 from aiogram import Bot
 from aiogram.types import User as TelegramUser
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 
 from config import config
 from database.core import async_session_maker
 from database.models import Post
 from utils.admin_utils import refresh_card
+from utils.drafts import delete_abandoned_drafts
 from utils.moderation import log_action, notify_user, publish_post
 from utils.post_service import get_post, transition
 from utils.timefmt import format_local
@@ -17,13 +19,16 @@ from utils.timefmt import format_local
 logger = logging.getLogger(__name__)
 
 CHECK_INTERVAL = 30
+CLEANUP_INTERVAL = 3600
 POSTPONED_TEXT = "⏳ Публикация поста #{post_id} отложена: он снова на проверке у модераторов."
 _slot_lock = asyncio.Lock()
 
 
-async def next_slot() -> datetime:
+async def next_slot(ignored_post_id: int = 0) -> datetime:
     async with async_session_maker() as session:
-        last_scheduled = await session.scalar(select(func.max(Post.scheduled_at)).where(Post.status == "scheduled"))
+        last_scheduled = await session.scalar(
+            select(func.max(Post.scheduled_at)).where(Post.status == "scheduled", Post.id != ignored_post_id)
+        )
         last_published = await session.scalar(select(func.max(Post.published_at)))
 
     now = datetime.utcnow()
@@ -61,19 +66,15 @@ async def publish_due(bot: Bot) -> None:
         await refresh_card(bot, post_id)
         await notify_user(
             bot, config.MODERATION_CHAT_ID,
-            f"⚠️ Пост #{post_id} не удалось опубликовать по расписанию, он снова ждёт решения (/queue)."
+            f"⚠️ Пост #post_{post_id} не удалось опубликовать по расписанию, он снова ждёт решения (/queue). "
+            f"Сначала проверь, нет ли его уже в канале."
         )
         post, _ = await get_post(post_id)
         await notify_user(bot, post.user_id, POSTPONED_TEXT.format(post_id=post_id))
 
     for post_id in due:
         async with _slot_lock:
-            async with async_session_maker() as session:
-                await session.execute(
-                    update(Post).where(Post.id == post_id, Post.status == "scheduled").values(scheduled_at=None)
-                )
-                await session.commit()
-            slot = await next_slot()
+            slot = await next_slot(post_id)
             moved = await transition(post_id, ("scheduled",), "scheduled", scheduled_at=slot)
         if moved:
             post, _ = await get_post(post_id)
@@ -92,16 +93,23 @@ async def recover_interrupted(bot: Bot) -> None:
         await refresh_card(bot, post_id)
         await notify_user(
             bot, config.MODERATION_CHAT_ID,
-            f"⚠️ Публикация поста #{post_id} прервалась из-за рестарта. "
+            f"⚠️ Публикация поста #post_{post_id} прервалась из-за рестарта. "
             f"Проверь, нет ли его уже в канале, прежде чем одобрять снова."
         )
 
 
 async def run_scheduler(bot: Bot) -> None:
     await recover_interrupted(bot)
+    next_cleanup = 0.0
     while True:
         try:
             await publish_due(bot)
         except Exception:
             logger.exception("Ошибка планировщика публикаций")
+        if time.monotonic() >= next_cleanup:
+            next_cleanup = time.monotonic() + CLEANUP_INTERVAL
+            try:
+                await delete_abandoned_drafts()
+            except Exception:
+                logger.exception("Ошибка очистки черновиков")
         await asyncio.sleep(CHECK_INTERVAL)

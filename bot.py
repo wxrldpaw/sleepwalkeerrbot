@@ -14,7 +14,7 @@ from middleware.menu_reset import MenuResetMiddleware
 from middleware.throttling import ThrottlingMiddleware
 from middleware.user_control import UserControlMiddleware
 from middleware.no_admin_buttons import NoButtonsInAdminChatMiddleware
-from handlers import errors, membership, submission, user_profile, my_posts, stats, moderation, moderator_dialogs, moderator_commands, admin, help, other
+from handlers import errors, membership, submission, user_profile, my_posts, reactions, moderation, moderator_dialogs, moderator_commands, history, admin, help, other
 from utils.backup import run_backups
 from utils.schedule import run_scheduler
 
@@ -48,15 +48,17 @@ def create_dispatcher() -> Dispatcher:
     dp.callback_query.outer_middleware(throttling)
     dp.message.outer_middleware(UserControlMiddleware())
     dp.message.outer_middleware(MenuResetMiddleware())
+    dp.message.outer_middleware(AlbumMiddleware())
     dp.callback_query.outer_middleware(UserControlMiddleware())
-    dp.message.middleware(AlbumMiddleware())
+    dp.include_router(admin.owner_router)
     dp.include_router(user_profile.router)
     dp.include_router(my_posts.router)
-    dp.include_router(stats.router)
+    dp.include_router(reactions.router)
     dp.include_router(submission.router)
     dp.include_router(moderation.router)
     dp.include_router(moderator_dialogs.router)
     dp.include_router(moderator_commands.router)
+    dp.include_router(history.router)
     dp.include_router(admin.router)
     dp.include_router(help.router)
     dp.include_router(other.router)

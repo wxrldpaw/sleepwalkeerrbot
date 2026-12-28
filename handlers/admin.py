@@ -22,12 +22,17 @@ import asyncio
 import io
 import os
 from keyboards.inline import get_reply_to_moder_kb
+from utils.access import is_admin
 from utils.backup import send_backup
+from utils.menu import edit_menu
 from utils.moderation import ban_user, log_action, notify_user, send_admin_reply
 from utils.profile import profile_view
 from utils.text import parse_user_id
+from utils.user_export import send_user_export
 
 router = Router()
+owner_router = Router()
+owner_router.message.filter(F.from_user.id == config.ADMIN_ID)
 
 @router.callback_query(AdminToggleCallback.filter())
 async def process_admin_toggle(query: CallbackQuery, callback_data: AdminToggleCallback):
@@ -64,9 +69,17 @@ async def process_admin_toggle(query: CallbackQuery, callback_data: AdminToggleC
         public_text, new_kb = await profile_view(user, query.from_user.id, query.message.chat)
 
         try:
-            await query.message.edit_text(text=public_text, reply_markup=new_kb)
+            await edit_menu(query, public_text, new_kb)
         except TelegramBadRequest:
             pass
+
+
+async def can_manage(message: types.Message) -> bool:
+    if message.from_user is None:
+        return False
+    if message.from_user.id == config.ADMIN_ID:
+        return True
+    return message.chat.id == config.MODERATION_CHAT_ID and await is_admin(message.from_user.id)
 
 
 async def handle_reply(message: types.Message, command: CommandObject, bot: Bot, media: list[types.Message]):
@@ -91,19 +104,24 @@ async def handle_reply(message: types.Message, command: CommandObject, bot: Bot,
     await send_admin_reply(bot, message, target_id, reply_text, [item.message_id for item in media])
 
 
+@owner_router.message(F.media_group_id)
 @router.message(F.chat.id == config.MODERATION_CHAT_ID, F.media_group_id)
 async def reply_with_album(message: types.Message, bot: Bot, album: list[types.Message]):
     for item in album:
         found = await Command("reply")(item, bot)
         if found:
+            if not await can_manage(item):
+                await item.answer("<b>⛔️ Ты не можешь использовать эту команду.</b>")
+                return
             await handle_reply(item, found["command"], bot, album)
             return
     raise SkipHandler
 
 
+@owner_router.message(Command("reply"))
 @router.message(Command("reply"))
 async def cmd_admin_reply(message: types.Message, command: CommandObject, bot: Bot):
-    if message.chat.id != config.MODERATION_CHAT_ID:
+    if not await can_manage(message):
         await message.answer("<b>⛔️ Ты не можешь использовать эту команду.</b>")
         return
 
@@ -112,7 +130,7 @@ async def cmd_admin_reply(message: types.Message, command: CommandObject, bot: B
 
 @router.message(Command("ban"))
 async def cmd_manual_ban(message: types.Message, command: CommandObject, bot: Bot):
-    if message.chat.id != config.MODERATION_CHAT_ID:
+    if not await can_manage(message):
         await message.answer("<b>⛔️ Ты не можешь использовать эту команду.</b>")
         return
 
@@ -188,7 +206,7 @@ async def cmd_manual_ban(message: types.Message, command: CommandObject, bot: Bo
 
 @router.message(Command("unban"))
 async def cmd_unban_user(message: types.Message, command: CommandObject, bot: Bot):
-    if message.chat.id != config.MODERATION_CHAT_ID:
+    if not await can_manage(message):
         await message.answer("<b>⛔️ Ты не можешь использовать эту команду.</b>")
         return
 
@@ -339,3 +357,27 @@ async def cmd_export_db(message: types.Message):
 
     if message.chat.id != config.ADMIN_ID:
         await message.answer("<b>📦 Бэкап отправлен главному админу в личку.</b>")
+
+
+@router.message(Command("export_user"))
+async def cmd_export_user(message: types.Message, command: CommandObject):
+    if not await can_manage(message):
+        await message.answer("<b>⛔️ Ты не можешь использовать эту команду.</b>")
+        return
+
+    target_id = message.from_user.id
+    if command.args:
+        target_id = parse_user_id(command.args)
+        if target_id is None:
+            await message.answer("<b>⚠️ Использование:</b> <code>/export_user [ID]</code>")
+            return
+
+    try:
+        await message.bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.UPLOAD_DOCUMENT)
+        found = await send_user_export(message.bot, target_id, message.chat.id)
+    except Exception as e:
+        await message.answer(f"❌ Не удалось отправить данные:\n<code>{html.quote(str(e))}</code>")
+        return
+
+    if not found:
+        await message.answer("<b>❌ Пользователь с таким ID не найден в базе.</b>")

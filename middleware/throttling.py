@@ -30,6 +30,7 @@ class ThrottlingMiddleware(BaseMiddleware):
                 self.last_album[user.id] = album
             return await handler(event, data)
 
-        if self.warnings.allow(user.id):
-            text = "🐢 Слишком быстро. Подожди несколько секунд."
-            await event.answer(text)
+        if isinstance(event, CallbackQuery):
+            await event.answer()
+        elif self.warnings.allow(user.id):
+            await event.answer("🐢 Слишком быстро. Подожди несколько секунд.")
